@@ -35,6 +35,14 @@ Notas:
 2. En *Build and deployment*, elige **Deploy from a branch**, rama **main**, carpeta **/ (root)**, y guarda.
 3. En uno o dos minutos el juego queda en `https://crisai2026.github.io/monster-sim-aotearoa/`.
 
+## Mapas reales (Auckland)
+
+Auckland usa datos abiertos reales: costa, relieve y calles (OpenStreetMap), edificios (LINZ), y población del censo 2023 (Stats NZ). A zoom alto se ven las huellas reales de cada edificio; el botón **🏘 Street** (o la tecla **S**) baja a nivel calle.
+
+Los scripts que preparan esos datos están en `pipeline/`. Se corren en este orden: `build_city.py`, `road_graph.py`, `house_slots.py` y `footprints.py`. Las otras ciudades siguen con su mapa de siempre hasta que se les haga el suyo.
+
+Créditos de datos: © colaboradores de OpenStreetMap (ODbL), LINZ (CC BY 4.0), Stats NZ (CC BY 4.0).
+
 ## Ajustes rápidos (en `index.html`)
 
 - `MONSTER_SCALE`: tamaño de los monstruos en el mapa (0.6 por defecto).
