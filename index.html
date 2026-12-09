@@ -645,6 +645,20 @@ canvas#cv.dragging { cursor: grabbing; }
 .cam-ctl .cam-z { font: 700 12px "Chakra Petch", sans-serif; color: var(--cyan); min-width: 36px; text-align: center; }
 .cam-ctl .cam-hint { font-size: 11px; color: var(--muted); margin-right: 4px; }
 @media (max-width: 700px) { .cam-ctl .cam-hint { display: none; } }
+canvas#cv.selecting { cursor: crosshair; }
+.area-panel {
+  position: absolute; left: 12px; top: 46px; z-index: 5; min-width: 210px; max-width: 270px;
+  background: rgba(6, 18, 28, 0.9); border: 1px solid #2ee6b5; border-radius: 6px; padding: 7px 10px;
+  font: 600 12px "Chakra Petch", sans-serif; color: var(--ink);
+}
+.area-panel .ap-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; color: #2ee6b5; }
+.area-panel .ap-head button { background: transparent; border: 0; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 2px; }
+.area-panel .ap-head button:hover { color: var(--ink); }
+.area-panel .ap-row { display: flex; justify-content: space-between; gap: 14px; margin-top: 3px; }
+.area-panel .ap-row b { color: #fff; font-size: 13px; }
+.area-panel .ap-sub { font-weight: 500; font-size: 10.5px; color: var(--muted); text-align: right; min-height: 0; }
+.area-panel .ap-sub:empty { display: none; }
+.area-panel .ap-bad { color: #ff7a66; }
 </style>
 </head>
 <body>
@@ -750,6 +764,17 @@ canvas#cv.dragging { cursor: grabbing; }
         <div class="traffic-hud">
           🚗 Cars on the road: <b id="trafficCount">0</b>
         </div>
+        <div class="area-panel" id="areaPanel" style="display:none">
+          <div class="ap-head"><b id="apTitle">📐 Selected area</b><button id="apClose" type="button" title="Clear the selection" aria-label="Clear the selection">✕</button></div>
+          <div class="ap-row"><span>🏠 Houses</span><b id="apHouses">–</b></div>
+          <div class="ap-sub" id="apHousesSub"></div>
+          <div class="ap-row" id="apBRow"><span>🏢 All buildings</span><b id="apBuild">–</b></div>
+          <div class="ap-sub" id="apBuildSub"></div>
+          <div class="ap-row"><span>👥 People</span><b id="apPeople">–</b></div>
+          <div class="ap-sub" id="apPeopleSub"></div>
+          <div class="ap-row"><span>🚗 Cars (estimate)</span><b id="apCars">–</b></div>
+          <div class="ap-sub" id="apCarsSub"></div>
+        </div>
         <div class="cam-ctl" id="camCtl">
           <span class="cam-hint">Pinch or scroll to zoom · drag to move</span>
           <button id="camOut" type="button" title="Zoom out (−)" aria-label="Zoom out">−</button>
@@ -757,6 +782,8 @@ canvas#cv.dragging { cursor: grabbing; }
           <button id="camIn" type="button" title="Zoom in (+)" aria-label="Zoom in">+</button>
           <button id="camFit" type="button" title="Show the whole city (0)">⤢ Fit</button>
           <button id="camStreet" type="button" title="Street level: every real house (S)" style="display:none">🏘 Street</button>
+          <button id="camSelect" type="button" aria-pressed="false" title="Select an area and see what is in it (A)">📐 Select</button>
+          <button id="camLasso" type="button" aria-pressed="false" title="Draw the area freehand instead of a rectangle" style="display:none">✏️ Lasso</button>
           <button id="camFollow" type="button" aria-pressed="false" title="Follow the monster (F)">🎯 Follow</button>
         </div>
       </div>
@@ -1187,6 +1214,7 @@ let housesLost = 0;
 let baseStale = true;
 // Cars: each dot on the map stands for many real cars (about 2.5 people per car)
 const CAR_CAP = 900;
+const AREA_CFG = { maskPx: 16, houseMinM2: 40, houseMaxM2: 400, refreshMs: 500, minDragPx: 6, edgeTolPx: 10 };   // area selection: lasso accuracy, what counts as a "house", panel refresh
 const totalCars = c => c.pop * (c.carPct ?? 60) / 100 / 2.5;
 const carsPerDot = c => Math.max(1, totalCars(c) / CAR_CAP);
 // Live commands the player can change during a run
@@ -1950,6 +1978,8 @@ function buildGrid() {
     });
   }
 
+  grid.forEach(g => { g.pop0 = g.pop || 0; g.out = 0; });          // for the area panel: who was here, who got out
+  if (window.selClear) selClear(true);
   // Houses: the city's real house count is shared out over its suburb squares
   const resCells = grid.filter(g => g.type === "res");
   const perCell = resCells.length ? c.houses / resCells.length : 0;
@@ -2329,7 +2359,7 @@ function simStep() {
         }
         const evacuees = g.pop * evacRate * rate;
         g.pop -= evacuees;
-        outCount += evacuees;
+        outCount += evacuees; g.out = (g.out || 0) + evacuees;
 
         // Spawn evacuation vehicle on nearby road
         if (Math.random() < 0.02 * (c.carPct ?? 60) / 60 && vehicles.length < CAR_CAP && c.real && c.real.g) {
@@ -3095,6 +3125,7 @@ function draw() {
     else drawRoadChunks(ctx, cellW, x0, y0, x1, y1, z, dpr);
   }
 
+  if (window.selDraw) selDraw(ctx, cellW, z);
   for (const g of grid) {
     if (!(g.burn > 0 || g.wet > 0 || g.frozen > 0 || g.defense)) continue;
     const rx = g.x * cellW, ry = g.y * cellW;
@@ -3467,6 +3498,7 @@ function clearPick() {
   document.querySelectorAll(".def-btn").forEach(b => b.setAttribute("aria-pressed", "false"));
 }
 $("cv").addEventListener("click", e => {
+  if (selMode) return;                              // in select mode a drag outlines an area, it does not place units
   if (!activeAction || !simLive()) return;
   if (camDragged) return;                          // that was a drag, not a click
   const [clickX, clickY] = cellFromEvent(e);
@@ -4062,6 +4094,215 @@ function syncCamUI() {
   $("camOut").disabled = camT.z <= CAM_MIN + 0.01;
 }
 
+// ================= Area selection =================
+// Pick any area (rectangle, or freehand lasso) and see what is inside: houses, buildings, people, cars.
+let selMode = false, selShape = "rect", selDrag = null, selRect = null, selPoly = null, selMask = null, selEntries = null, selTimer = 0, selInfo = null;
+const selWorld = e => {                                    // pointer -> map position in game squares (floats)
+  const rect = $("cv").getBoundingClientRect(), [vw, vh] = camViewSize(), cellW = vw / W;
+  const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+  return [(cam.cx * vw + (sx - vw / 2) / cam.z) / cellW, (cam.cy * vh + (sy - vh / 2) / cam.z) / cellW];
+};
+function setSel(on) {
+  selMode = !!on; selDrag = null;
+  $("cv").classList.toggle("selecting", selMode); if (!selMode) $("cv").style.cursor = "";
+  $("camSelect").setAttribute("aria-pressed", String(selMode));
+  $("camLasso").style.display = selMode ? "" : "none";
+  camRefresh();
+}
+function selClear(noDraw) {
+  selRect = selPoly = selMask = selEntries = selInfo = null; selDrag = null;
+  clearInterval(selTimer); selTimer = 0;
+  const p = $("areaPanel"); if (p) p.style.display = "none";
+  if (noDraw !== true) camRefresh();
+}
+function selAbort() { selDrag = null; }
+function selEdgeHit(e) {                                   // grabbing an edge or corner of the rectangle to resize it
+  if (selShape !== "rect" || !selRect) return null;
+  const [mx, my] = selWorld(e), [vw] = camViewSize(), tol = AREA_CFG.edgeTolPx / (vw / W * cam.z);
+  const r = selRect, inX = mx > r.x0 - tol && mx < r.x1 + tol, inY = my > r.y0 - tol && my < r.y1 + tol;
+  if (!inX || !inY) return null;
+  const h = { l: Math.abs(mx - r.x0) < tol, r: Math.abs(mx - r.x1) < tol, t: Math.abs(my - r.y0) < tol, b: Math.abs(my - r.y1) < tol };
+  return (h.l || h.r || h.t || h.b) ? h : null;
+}
+function selBegin(e) {
+  const [x, y] = selWorld(e);
+  camDragged = true;
+  const h = selEdgeHit(e);
+  if (h && selShape === "rect") selDrag = { kind: "resize", h, sx: e.clientX, sy: e.clientY, moved: true };
+  else selDrag = { kind: selShape, x0: x, y0: y, pts: [[x, y]], sx: e.clientX, sy: e.clientY, moved: false };
+  return true;
+}
+function selHover(e) {
+  const h = selEdgeHit(e), cv = $("cv");
+  cv.style.cursor = !h ? "" : ((h.l || h.r) && (h.t || h.b)) ? ((h.l && h.t) || (h.r && h.b) ? "nwse-resize" : "nesw-resize") : (h.l || h.r) ? "ew-resize" : "ns-resize";
+}
+function selMove(e) {
+  const d = selDrag; if (!d) return;
+  let [x, y] = selWorld(e);
+  x = Math.max(0, Math.min(W, x)); y = Math.max(0, Math.min(H, y));
+  if (!d.moved && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < AREA_CFG.minDragPx) return;
+  d.moved = true;
+  if (d.kind === "resize") {
+    const r = selRect;
+    if (d.h.l) r.x0 = Math.min(x, r.x1 - 0.01); if (d.h.r) r.x1 = Math.max(x, r.x0 + 0.01);
+    if (d.h.t) r.y0 = Math.min(y, r.y1 - 0.01); if (d.h.b) r.y1 = Math.max(y, r.y0 + 0.01);
+  } else if (d.kind === "rect") {
+    selRect = { x0: Math.min(d.x0, x), y0: Math.min(d.y0, y), x1: Math.max(d.x0, x), y1: Math.max(d.y0, y) }; selPoly = null;
+  } else {
+    const l = d.pts[d.pts.length - 1];
+    if (Math.hypot(x - l[0], y - l[1]) > 0.01) d.pts.push([x, y]);
+    selPoly = d.pts.slice(); selRect = null;
+  }
+  camRefresh();
+}
+function selEnd(e) {
+  const d = selDrag; selDrag = null; if (!d) return;
+  if (!d.moved) { selClear(); return; }                    // a plain click clears the selection
+  if (d.kind === "lasso") {
+    if (d.pts.length < 3) { selClear(); return; }
+    selPoly = simplifyPoly(d.pts, 0.02); selRect = null;
+  }
+  selCompute();
+}
+function simplifyPoly(p, tol) {                            // drop points that are too close to the previous kept one
+  const o = [p[0]];
+  for (let i = 1; i < p.length; i++) if (Math.hypot(p[i][0] - o[o.length - 1][0], p[i][1] - o[o.length - 1][1]) >= tol) o.push(p[i]);
+  return o;
+}
+function selDraw(ctx, cellW, z) {
+  if (!selRect && !selPoly) return;
+  ctx.save();
+  ctx.lineWidth = 2 / z; ctx.setLineDash([6 / z, 4 / z]); ctx.strokeStyle = "#2ee6b5"; ctx.fillStyle = "rgba(46, 230, 181, 0.13)";
+  ctx.beginPath();
+  if (selRect) ctx.rect(selRect.x0 * cellW, selRect.y0 * cellW, (selRect.x1 - selRect.x0) * cellW, (selRect.y1 - selRect.y0) * cellW);
+  else { selPoly.forEach((q, i) => i ? ctx.lineTo(q[0] * cellW, q[1] * cellW) : ctx.moveTo(q[0] * cellW, q[1] * cellW)); if (!selDrag) ctx.closePath(); }
+  if (selRect || !selDrag) ctx.fill();
+  ctx.stroke();
+  if (selRect && !selDrag) {                               // little grips on the corners
+    ctx.setLineDash([]); ctx.fillStyle = "#2ee6b5";
+    for (const [qx, qy] of [[selRect.x0, selRect.y0], [selRect.x1, selRect.y0], [selRect.x0, selRect.y1], [selRect.x1, selRect.y1]]) ctx.fillRect(qx * cellW - 3 / z, qy * cellW - 3 / z, 6 / z, 6 / z);
+  }
+  ctx.restore();
+}
+
+// --- what is in the area ---
+// Squares the area covers completely use the square's own totals; squares it only clips are counted building by building.
+function selBuildMask() {
+  const P = AREA_CFG.maskPx, xs = selPoly.map(q => q[0]), ys = selPoly.map(q => q[1]);
+  const bx0 = Math.max(0, Math.floor(Math.min(...xs))), by0 = Math.max(0, Math.floor(Math.min(...ys)));
+  const bx1 = Math.min(W, Math.ceil(Math.max(...xs))), by1 = Math.min(H, Math.ceil(Math.max(...ys)));
+  const mw = Math.max(1, (bx1 - bx0) * P), mh = Math.max(1, (by1 - by0) * P);
+  const cvm = document.createElement("canvas"); cvm.width = mw; cvm.height = mh;
+  const c = cvm.getContext("2d", { willReadFrequently: true });
+  c.fillStyle = "#fff"; c.beginPath();
+  selPoly.forEach((q, i) => { const px = (q[0] - bx0) * P, py = (q[1] - by0) * P; i ? c.lineTo(px, py) : c.moveTo(px, py); });
+  c.closePath(); c.fill();
+  const a = c.getImageData(0, 0, mw, mh).data, m = new Uint8Array(mw * mh);
+  for (let i = 0; i < m.length; i++) m[i] = a[i * 4 + 3] > 127 ? 1 : 0;
+  return { m, mw, mh, bx0, by0, bx1, by1 };
+}
+function selIn(x, y) {                                     // is this point (game squares) inside the area?
+  if (selRect) return x >= selRect.x0 && x <= selRect.x1 && y >= selRect.y0 && y <= selRect.y1;
+  const k = selMask, P = AREA_CFG.maskPx, px = Math.floor((x - k.bx0) * P), py = Math.floor((y - k.by0) * P);
+  return px >= 0 && py >= 0 && px < k.mw && py < k.mh && k.m[py * k.mw + px] === 1;
+}
+function selCover(gx, gy) {                                // share of square (gx, gy) the area covers, 0..1
+  if (selRect) {
+    const ox = Math.min(gx + 1, selRect.x1) - Math.max(gx, selRect.x0), oy = Math.min(gy + 1, selRect.y1) - Math.max(gy, selRect.y0);
+    return ox > 0 && oy > 0 ? ox * oy : 0;
+  }
+  const k = selMask, P = AREA_CFG.maskPx; let n = 0;
+  for (let j = 0; j < P; j++) {
+    const py = (gy - k.by0) * P + j; if (py < 0 || py >= k.mh) continue;
+    for (let i = 0; i < P; i++) { const px = (gx - k.bx0) * P + i; if (px >= 0 && px < k.mw) n += k.m[py * k.mw + px]; }
+  }
+  return n / (P * P);
+}
+function fpExtras() {                                      // per square: how many house-sized buildings, and the total roof area (computed once)
+  if (FP.hsz) return;
+  const n = FP.cnt.length, hsz = new Uint16Array(n), area = new Float32Array(n), A0 = AREA_CFG.houseMinM2, A1 = AREA_CFG.houseMaxM2;
+  for (let i = 0; i < n; i++) {
+    let h = 0, a = 0;
+    for (let k = FP.off[i]; k < FP.off[i + 1]; k++) {
+      const q = k * 5, ar = sideM(FP.data[q + 2]) * sideM(FP.data[q + 3]);
+      a += ar; if (ar >= A0 && ar < A1) h++;
+    }
+    hsz[i] = h; area[i] = a;
+  }
+  FP.hsz = hsz; FP.area = area;
+}
+function selCompute() {
+  if (!selRect && !selPoly) return;
+  if (selPoly) selMask = selBuildMask();
+  const A0 = AREA_CFG.houseMinM2, A1 = AREA_CFG.houseMaxM2;
+  let gx0, gx1, gy0, gy1;
+  if (selRect) { gx0 = Math.floor(selRect.x0); gx1 = Math.min(W - 1, Math.floor(selRect.x1)); gy0 = Math.floor(selRect.y0); gy1 = Math.min(H - 1, Math.floor(selRect.y1)); }
+  else { gx0 = selMask.bx0; gx1 = selMask.bx1 - 1; gy0 = selMask.by0; gy1 = selMask.by1 - 1; }
+  if (FP) fpExtras();
+  const E = [];
+  let areaSq = 0;
+  for (let gy = Math.max(0, gy0); gy <= gy1; gy++) for (let gx = Math.max(0, gx0); gx <= gx1; gx++) {
+    const cov = selCover(gx, gy); if (cov <= 0) continue;
+    const i = gy * W + gx; if (grid[i] && grid[i].type !== "water") areaSq += cov;      // km² counts land only
+    const e = { i, cov, fB: cov, nB: 0, fH: cov, fA: cov };
+    if (FP && FP.cnt[i]) {
+      if (cov >= 0.999) { e.nB = FP.cnt[i]; e.fB = 1; e.fH = 1; e.fA = 1; }
+      else {                                               // clipped square: look at each building
+        let nb = 0, nh = 0, ar = 0;
+        for (let k = FP.off[i]; k < FP.off[i + 1]; k++) {
+          const q = k * 5;
+          if (!selIn(gx + FP.data[q] / 255, gy + FP.data[q + 1] / 255)) continue;
+          const a = sideM(FP.data[q + 2]) * sideM(FP.data[q + 3]);
+          nb++; ar += a; if (a >= A0 && a < A1) nh++;
+        }
+        e.nB = nb; e.fB = nb / FP.cnt[i];
+        e.fH = FP.hsz[i] ? nh / FP.hsz[i] : cov;
+        e.fA = FP.area[i] ? ar / FP.area[i] : cov;
+      }
+    } else e.nB = 0;
+    E.push(e);
+  }
+  const cityC = CITIES[city], mps = FP ? FP.mps : (cityC.real && cityC.real.cell_m) || 0;
+  selEntries = E;
+  selInfo = { km2: mps ? areaSq * mps * mps / 1e6 : null, hasB: !!FP };
+  clearInterval(selTimer); selTimer = setInterval(selRefresh, AREA_CFG.refreshMs);
+  selRefresh(true);
+  camRefresh();
+}
+function selRefresh(force) {
+  if (!selEntries) return;
+  let houses = 0, hLost = 0, build = 0, buildLost = 0, ppl = 0, ppl0 = 0, out = 0, owned = 0;
+  const c = CITIES[city], carRate = (c.carPct ?? 60) / 100 / 2.5;
+  for (const e of selEntries) {
+    const g = grid[e.i]; if (!g) continue;
+    build += e.nB; if (g.dead) buildLost += e.nB;
+    if (g.type === "res") { const h = (g.houses || 0) * e.fH; houses += h; if (g.dead) hLost += h; }
+    ppl += (g.pop || 0) * e.fA; ppl0 += (g.pop0 || 0) * e.fA; out += (g.out || 0) * e.fA;
+  }
+  owned = ppl0 * carRate;
+  let dots = 0;
+  for (const v of vehicles) if (selIn(v.x, v.y)) dots++;
+  const perDot = carsPerDot(c), lost = Math.max(0, ppl0 - ppl - out);
+  const set = (id, t) => { $(id).textContent = t; };
+  set("apTitle", "📐 Selected area" + (selInfo.km2 != null ? " · " + (selInfo.km2 < 0.1 ? (selInfo.km2 * 100).toFixed(1) + " ha" : selInfo.km2.toFixed(selInfo.km2 < 10 ? 2 : 1) + " km²") : ""));
+  set("apHouses", fmt(houses - hLost));
+  set("apHousesSub", hLost > 0.5 ? fmt(hLost) + " destroyed of " + fmt(houses) : "");
+  $("apBRow").style.display = selInfo.hasB ? "" : "none";
+  set("apBuild", fmt(build - buildLost));
+  set("apBuildSub", buildLost > 0 ? fmt(buildLost) + " destroyed of " + fmt(build) : (selInfo.hasB ? "houses, flats, shops, sheds, towers…" : ""));
+  set("apPeople", fmt(ppl));
+  set("apPeopleSub", (out >= 0.5 || lost >= 0.5) ? "started with " + fmt(ppl0) + " · " + fmt(out) + " evacuated · " + fmt(lost) + " lost" : "");
+  set("apCars", "~" + fmt(owned));
+  set("apCarsSub", dots > 0 ? "belong to people here · ~" + fmt(dots * perDot) + " on the road now" : "belong to people here · none on the road right now");
+  $("areaPanel").style.display = "";
+}
+window.selClear = selClear; window.selDraw = selDraw;
+$("camSelect").onclick = () => setSel(!selMode);
+$("camLasso").onclick = () => { selShape = selShape === "rect" ? "lasso" : "rect"; $("camLasso").setAttribute("aria-pressed", String(selShape === "lasso")); $("camLasso").textContent = selShape === "lasso" ? "▭ Rectangle" : "✏️ Lasso"; };
+$("apClose").onclick = selClear;
+document.addEventListener("click", e => { if (selMode && e.target.closest && e.target.closest(".def-btn")) setSel(false); });
+
+
 (function () {
   const cv = $("cv"), ptrs = new Map();
   let downPos = null, pinch = null;
@@ -4073,10 +4314,13 @@ function syncCamUI() {
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (ptrs.size === 1) { camDragged = false; downPos = { x: e.clientX, y: e.clientY }; }
     pinch = null;
+    if (ptrs.size > 1) selAbort(); else if (selMode && selBegin(e)) return;
   });
   cv.addEventListener("pointermove", e => {
     const p = ptrs.get(e.pointerId);
     if (!p) return;
+    if (selMode && selDrag) { camDragged = true; selMove(e); return; }
+    if (selMode && ptrs.size === 1) selHover(e);
     if (ptrs.size === 1) {
       if (!camDragged && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) < 5) return;   // still a click
       if (!camDragged) { camDragged = true; cv.classList.add("dragging"); }
@@ -4098,6 +4342,7 @@ function syncCamUI() {
     }
   });
   const up = e => {
+    if (selDrag) selEnd(e);
     ptrs.delete(e.pointerId);
     pinch = null;
     if (!ptrs.size) cv.classList.remove("dragging");
@@ -4167,6 +4412,8 @@ function syncCamUI() {
       case "-": case "_": zoomAt(1 / 1.4, ...center(), true); break;
       case "0": $("camFit").click(); break;
       case "s": case "S": $("camStreet").click(); break;
+      case "a": case "A": $("camSelect").click(); break;
+      case "Escape": if (selMode) setSel(false); else selClear(); break;
       case "f": case "F": toggleFollow(); break;
       case "ArrowLeft":  e.preventDefault(); stopFollow(); panScreen(step, 0, true); break;
       case "ArrowRight": e.preventDefault(); stopFollow(); panScreen(-step, 0, true); break;
