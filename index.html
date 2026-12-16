@@ -1675,6 +1675,301 @@ function stepRoadVehicles(g) {
   }
 }
 
+// ================= Traffic on real maps =================
+// Every road piece carries cars. Zoomed out they are thinned (about TRAFFIC_CFG.maxCars at once) and the roads glow green -> red with the jam.
+// Close up every car is its own little car: it keeps its distance, brakes, queues, crashes, and turns round when the road is wrecked.
+const TRAFFIC_CFG = {
+  timeScale: 6,                       // cars move this many times faster than in life, so you can watch them
+  maxCars: 12000,                     // most cars simulated and drawn at once
+  carM: 4.5, drawM: 6, minGapM: 2.5, headwayS: 1.3, accel: 2.5, brake: 7,
+  limits: [11, 14, 27],               // free speed in m/s by road class (local street, main road, motorway)
+  weights: [0.5, 2, 5],               // how busy each class is compared with the others on a normal day
+  lanes: [1, 1, 2],                   // lanes each way
+  critical: [60, 110, 200],           // cars per km (both ways) where a road starts to jam
+  evacBoost: [20, 70, 160],           // extra cars per km on the roads that lead out of town at the peak of an evacuation
+  evacRamp: 0.25,                     // how much busier every road gets at the peak of an evacuation (0 = no change)
+  exitGapS: 2.0,                      // seconds between cars leaving the map on one road
+  uturnS: 25,                         // seconds stuck before a driver turns round
+  crashPerCarS: 5e-7, crashClearS: 140,   // collisions: chance per car-second, and how long the wreck blocks the lane
+  ribbonZ: [2.5, 6],                  // zoom where the green/red glow fades out
+  colors: ["#f1f5f9", "#cbd5e1", "#94a3b8", "#334155", "#b91c1c", "#1d4ed8", "#a16207", "#15803d"],
+};
+let TR = null;
+const trClamp = (x, a, b) => x < a ? a : x > b ? b : x;
+
+function trafficInit(g, c) {
+  const NE = g.edges.length, NN = g.nx.length, mps = (FP && FP.mps) || c.real.cell_m || 462.5, km = [0, 0, 0];
+  const mx = new Float32Array(NE), my = new Float32Array(NE);
+  g.edges.forEach((e, i) => {
+    e.i = i; e.lenM = e.len * mps; e.mc = null; e.obs = -1; km[e.cls] += e.lenM / 1000;
+    const [x, y] = roadPoint(e, e.len / 2, true); mx[i] = x; my[i] = y;
+  });
+  TR = { g, c, mps, NE, NN, km, mx, my, load: new Float32Array(NE), jam: new Float32Array(NE), haz: new Float32Array(NE), flow: new Float32Array(NE),
+    exitCool: new Float32Array(NN), ord: [], surge: 0, moving: 0, thin: 1, active: [], win: null, minCls: -1, crashes: 0, left: 0, nCars: 0,
+    ver: 0, rib: null, ribAt: 0, lastLog: 0, nextCfg: 0, activeCars: 0, flowTot: 1 };
+  trafficReroute(c); trafficUpdate(c);
+}
+
+// Called whenever the escape routes are recomputed: who is stuck behind what, and where the evacuees will flow
+function trafficReroute(c) {
+  const T = TR, g = T.g, E = g.edges;
+  for (const e of E) {                                                  // where on a wrecked road the cars have to stop
+    if (e.blocked) { if (e.obs < 0) { e.obs = -1; for (let u = 0; u <= e.len; u += 0.06) { const [x, y] = roadPoint(e, u, true), cl = cellAt(Math.floor(x), Math.floor(y)); if (cl && cl.type !== "water" && (cl.dead || cl.burn > 0 || cl.wet > 0 || cl.frozen > 0)) { e.obs = u * T.mps; break; } } } }
+    else e.obs = -1;
+  }
+  const NN = T.NN, F = new Float32Array(NN); let tot = 0;               // every square sends its people to the nearest junction, then down the escape tree
+  if (g.cellNode) for (let i = 0; i < grid.length; i++) { const p = grid[i].pop; if (p > 0 && g.cellNode[i] >= 0) { F[g.cellNode[i]] += p; tot += p; } }
+  T.flowTot = Math.max(1, tot);
+  const ord = g.okNodes.filter(n => g.dist[n] < Infinity).sort((a, b) => g.dist[b] - g.dist[a]);
+  T.flow.fill(0);
+  for (const n of ord) { const ei = g.via[n]; if (ei < 0) continue; const e = E[ei], m = e.a === n ? e.b : e.a; T.flow[ei] = F[n]; F[m] += F[n]; }
+  for (let i = 0; i < E.length; i++) if (E[i].blocked) {                // queues build on the roads next to a blocked one
+    T.haz[i] = 1;
+    for (const n of [E[i].a, E[i].b]) for (const j of g.adj[n]) if (j !== i) T.haz[j] = Math.max(T.haz[j], 0.8);
+  }
+}
+
+// Called every simulation step: how busy is every road right now?
+function trafficUpdate(c) {
+  const T = TR, E = T.g.edges, C = TRAFFIC_CFG;
+  const fleet = totalCars(c), left = Math.max(0, c.pop - outCount - caughtCount);
+  const wsum = C.weights[0] * T.km[0] + C.weights[1] * T.km[1] + C.weights[2] * T.km[2], k = fleet * FLEET.moving / wsum;
+  T.surge = trClamp(outCount / (0.2 * c.pop), 0, 1) * trClamp(left / (0.35 * c.pop), 0, 1);
+  const mult = 1 + C.evacRamp * T.surge * (FLEET.movingMax / FLEET.moving - 1), fr = T.flowTot * 0.03;
+  for (let i = 0; i < T.NE; i++) T.haz[i] *= 0.9;
+  for (const th of threats) if (th.hp > 0) {                            // panic near the monster
+    const r = 3.5; for (let i = 0; i < T.NE; i++) if (Math.abs(T.mx[i] - th.x) < r && Math.abs(T.my[i] - th.y) < r) T.haz[i] = 1;
+  }
+  let total = 0;
+  for (let i = 0; i < T.NE; i++) {
+    const e = E[i], cls = e.cls;
+    let rho = k * C.weights[cls] * mult + T.surge * C.evacBoost[cls] * trClamp(T.flow[i] / fr, 0, 1);
+    rho *= 1 + 1.5 * T.haz[i];
+    if (e.blocked) rho *= 0.2;
+    T.load[i] = rho; T.jam[i] = Math.max(trClamp((rho / C.critical[cls] - 0.7) / 0.6, 0, 1), T.haz[i]);
+    total += rho * e.lenM / 1000;
+  }
+  T.moving = total; T.ver++;
+}
+
+function trColor() { const r = Math.random(); return r < 0.3 ? 0 : r < 0.55 ? 1 : r < 0.7 ? 2 : r < 0.82 ? 3 : 4 + ((Math.random() * 4) | 0); }   // mostly white, silver and grey, like real traffic
+function trCar(cls) {
+  return { u: 0, v: TRAFFIC_CFG.limits[cls] * 0.6, lane: 0, flee: Math.random() < TR.surge, wait: 0, crash: 0, col: trColor(), vf: 0.9 + Math.random() * 0.2 };
+}
+function trPopulate(e) {
+  const T = TR, C = TRAFFIC_CFG, nl = C.lanes[e.cls], len = e.lenM, gap = C.carM + C.minGapM + 2;
+  e.mc = [{ lanes: [[], []] }, { lanes: [[], []] }];
+  for (let d = 0; d < 2; d++) {
+    const nt = T.load[e.i] * len / 1000 / 2 * T.thin;
+    const n = Math.min(Math.floor(nt + Math.random()), nl * Math.floor(len / gap));
+    for (let k = 0; k < n; k++) { const c = trCar(e.cls); c.u = Math.random() * len; c.lane = k % nl; e.mc[d].lanes[c.lane].push(c); }
+    for (let l = 0; l < nl; l++) {
+      const a = e.mc[d].lanes[l]; a.sort((p, q) => q.u - p.u);
+      for (let i = 1; i < a.length; i++) if (a[i].u > a[i - 1].u - gap) { a.splice(i, 1); i--; }
+    }
+  }
+}
+// Keep the roads that are on screen (plus a margin) alive; everything else is forgotten
+function trWindow(z, x0, y0, x1, y1) {
+  const T = TR, minCls = z < 3.5 ? 1 : 0, w = T.win;
+  if (w && minCls === T.minCls && x0 >= w.x0 && y0 >= w.y0 && x1 <= w.x1 && y1 <= w.y1) return;
+  const mx = Math.max(1.5, (x1 - x0) * 0.25), my = Math.max(1.5, (y1 - y0) * 0.25);
+  const nw = { x0: x0 - mx, y0: y0 - my, x1: x1 + mx, y1: y1 + my }, keep = new Set(), g = T.g;
+  for (let cy = Math.max(0, Math.floor(nw.y0 / 16)); cy <= Math.floor(nw.y1 / 16); cy++) for (let cx = Math.max(0, Math.floor(nw.x0 / 16)); cx <= Math.floor(nw.x1 / 16); cx++) {
+    const list = g.chunkEdges.get(cx + "," + cy); if (!list) continue;
+    for (const e of list) if (e.cls >= minCls && e.bx1 >= nw.x0 && e.bx0 <= nw.x1 && e.by1 >= nw.y0 && e.by0 <= nw.y1) keep.add(e);
+  }
+  for (const e of T.active) if (!keep.has(e)) e.mc = null;
+  let sum = 0; for (const e of keep) sum += T.load[e.i] * e.lenM / 1000;
+  T.activeCars = sum; T.thin = Math.min(1, TRAFFIC_CFG.maxCars / Math.max(1, sum));
+  T.win = nw; T.minCls = minCls; T.active = [...keep];
+  for (const e of T.active) if (!e.mc) trPopulate(e);
+}
+
+function trNext(e, node, car) {
+  const T = TR, g = T.g;
+  if (car.flee || Math.random() < T.surge * 0.7) { const ei = g.via[node]; if (ei >= 0 && ei !== e.i) return g.edges[ei]; }
+  const adj = g.adj[node]; let tot = 0;
+  for (const j of adj) if (j !== e.i) tot += g.edges[j].cls >= e.cls ? 2 : 1;
+  if (tot === 0) return e;                                                 // dead end: turn round
+  let r = Math.random() * tot;
+  for (const j of adj) if (j !== e.i) { r -= g.edges[j].cls >= e.cls ? 2 : 1; if (r <= 0) return g.edges[j]; }
+  return e;
+}
+// Put a car at the start of a lane if there is room. Returns true when it fit.
+function trEnter(e2, fwd2, car) {
+  const C = TRAFFIC_CFG, nl = C.lanes[e2.cls], lane = Math.floor(Math.random() * nl), a = e2.mc[fwd2 ? 0 : 1].lanes[lane], rear = a[a.length - 1];
+  if (rear && rear.u < C.carM + C.minGapM + 2) return false;
+  car.u = 0; car.lane = lane; car.wait = 0; a.push(car); return true;
+}
+
+function trLane(e, d, arr, dt) {
+  const T = TR, C = TRAFFIC_CFG, len = e.lenM, node = d === 0 ? e.b : e.a, jam = T.jam[e.i];
+  const vlim = C.limits[e.cls] * (1 - 0.85 * jam), obs = e.obs >= 0 ? (d === 0 ? e.obs : len - e.obs) : -1;
+  const isExit = T.g.dist[node] === 0, gateShut = isExit && T.exitCool[node] > 0;
+  let lead = null, turn = null;
+  for (let i = 0; i < arr.length; i++) {
+    const c = arr[i];
+    if (c.crash > 0) { c.v = 0; c.crash -= dt; if (c.crash <= 0) { arr.splice(i, 1); i--; continue; } lead = c; continue; }
+    let gap;
+    if (lead) gap = lead.u - C.carM - c.u;
+    else if (obs >= 0 && obs > c.u - 1) gap = obs - 3 - c.u;
+    else if (gateShut) gap = len - c.u;
+    else gap = 1e9;
+    const vt = Math.min(vlim * c.vf, Math.max(0, (gap - C.minGapM) / C.headwayS));
+    c.v += trClamp(vt - c.v, -C.brake * dt, C.accel * dt);
+    c.u += c.v * dt;
+    if (lead && c.u > lead.u - C.carM - 0.3) { c.u = lead.u - C.carM - 0.3; c.v = Math.min(c.v, lead.v); }
+    if (c.v < 0.6) c.wait += dt; else c.wait = 0;
+    if (e.blocked && c.wait > C.uturnS) { (turn || (turn = [])).push(c); }
+    lead = c;
+  }
+  if (turn) for (const c of turn) {                                          // the road ahead is wrecked: turn round if there is room
+    const k = arr.indexOf(c); if (k < 0) continue;
+    const a2 = e.mc[1 - d].lanes[0], rear = a2[a2.length - 1], uu = len - c.u;
+    if (!rear || rear.u > C.carM + C.minGapM + 2) { arr.splice(k, 1); c.u = Math.max(0, uu); c.wait = 0; c.lane = 0; a2.push(c); a2.sort((p, q) => q.u - p.u); }
+  }
+  while (arr.length && arr[0].u >= len && arr[0].crash <= 0) {               // reached the junction
+    const c = arr[0];
+    if (isExit) {
+      if (T.exitCool[node] > 0) { c.u = len; c.v = 0; break; }
+      T.exitCool[node] = C.exitGapS; T.left++; arr.shift(); continue;
+    }
+    const e2 = trNext(e, node, c);
+    if (!e2.mc) { arr.shift(); continue; }                                   // it drove out of the part we are simulating
+    const fwd2 = e2.a === node;
+    if (e2 === e) { const a2 = e.mc[1 - d].lanes[0], rear = a2[a2.length - 1]; if (rear && rear.u < C.carM + C.minGapM + 2) { c.u = len; c.v = 0; break; } arr.shift(); c.u = 0; c.lane = 0; c.wait = 0; a2.push(c); continue; }   // dead end: turn round
+    if (trEnter(e2, fwd2, c)) { arr.shift(); if (Math.random() < T.surge) c.flee = true; } else { c.u = len; c.v = 0; break; }
+  }
+}
+
+// Advance everything by dt wall-clock seconds
+function trafficFrame(dtWall) {
+  const T = TR, C = TRAFFIC_CFG; if (!T || !T.win) return;
+  const spd = parseInt($("speed").value) || 4, dt = Math.min(dtWall, 0.05) * C.timeScale * (spd / 4);
+  for (const x of T.g.exits) if (T.exitCool[x] > 0) T.exitCool[x] -= dt;
+  let n = 0;
+  for (const e of T.active) {
+    const mc = e.mc; if (!mc) continue;
+    const nl = C.lanes[e.cls], len = e.lenM, vl = C.limits[e.cls], rate = Math.min(1, dt / Math.max(2, len / vl));
+    for (let d = 0; d < 2; d++) {
+      let cnt = 0;
+      for (let l = 0; l < nl; l++) { const a = mc[d].lanes[l]; if (a.length) trLane(e, d, a, dt); cnt += a.length; }
+      const nt = T.load[e.i] * len / 1000 / 2 * T.thin;                          // keep the road as busy as it should be
+      if (nt > cnt && T.nCars < C.maxCars * 1.1) { let sp = (nt - cnt) * rate; while (sp > 0) { if (Math.random() < sp) { const c = trCar(e.cls); c.v = vl * 0.7; trEnter(e, d === 0, c); } sp -= 1; } }
+      n += cnt;
+    }
+  }
+  T.nCars = n;
+  T.thinAt = (T.thinAt || 0) + dt;
+  if (T.thinAt > 1) {                                                          // the surge makes roads busier: thin again so we never draw more than maxCars
+    T.thinAt = 0; let sum = 0; for (const e of T.active) sum += T.load[e.i] * e.lenM / 1000;
+    T.activeCars = sum; T.thin = Math.min(1, C.maxCars / Math.max(1, sum));
+  }
+  if (n > 0 && Math.random() < C.crashPerCarS * n * dt * (1 + 5 * T.surge)) trCrash();
+}
+function trCrash() {
+  const T = TR, C = TRAFFIC_CFG;
+  for (let tries = 0; tries < 30; tries++) {
+    const e = T.active[Math.floor(Math.random() * T.active.length)]; if (!e || !e.mc) continue;
+    const d = Math.random() < 0.5 ? 0 : 1, l = Math.floor(Math.random() * C.lanes[e.cls]), a = e.mc[d].lanes[l];
+    if (a.length < 2) continue;
+    const c = a[1 + Math.floor(Math.random() * (a.length - 1))]; if (c.crash > 0 || c.u < 20 || c.u > e.lenM - 20) continue;
+    c.crash = C.crashClearS; T.crashes++; T.haz[e.i] = 1;
+    const now = performance.now();
+    if (now - T.lastLog > 8000 && running) { T.lastLog = now; logMsg("💥 A collision on a " + ["street", "main road", "motorway"][e.cls] + " is backing up the traffic."); }
+    return;
+  }
+}
+
+// Cars on the road right now inside the selected area (area panel)
+function trafficInRegion() {
+  const T = TR; let s = 0;
+  for (let i = 0; i < T.NE; i++) if (selIn(T.mx[i], T.my[i])) s += T.load[i] * T.g.edges[i].lenM / 1000;
+  return s;
+}
+
+function trRibbons(ctx, cellW, z, alpha, vx0, vy0, vx1, vy1) {
+  const T = TR, E = T.g.edges, now = performance.now();
+  if (!T.rib || T.rib.cw !== cellW || (T.rib.ver !== T.ver && now - T.ribAt > 600)) {            // pictures of the jam, one per 16x16 block of squares and colour
+    const B = new Map();
+    for (let i = 0; i < T.NE; i++) {
+      const e = E[i], j = T.jam[i]; if (e.cls === 0 && j < 0.5) continue;
+      const kind = e.cls * 4 + (j < 0.25 ? 0 : j < 0.55 ? 1 : j < 0.8 ? 2 : 3), pts = e.pts;
+      for (let k = 1; k < pts.length / 2; k++) {
+        const ax = pts[2 * k - 2], ay = pts[2 * k - 1], bx = pts[2 * k], by = pts[2 * k + 1];
+        const key = Math.floor((ax + bx) / 32) + "," + Math.floor((ay + by) / 32);
+        let arr = B.get(key); if (!arr) B.set(key, arr = new Array(12).fill(null));
+        const p = arr[kind] || (arr[kind] = new Path2D());
+        p.moveTo(ax * cellW, ay * cellW); p.lineTo(bx * cellW, by * cellW);
+      }
+    }
+    T.rib = { cw: cellW, ver: T.ver, B }; T.ribAt = now;
+  }
+  const col = ["#2fd27a", "#f5d33f", "#ff8a3d", "#ff3b3b"], wd = [0.06, 0.10, 0.17];
+  ctx.save(); ctx.lineCap = "butt"; ctx.lineJoin = "bevel";
+  for (let b = 0; b < 12; b++) {
+    const cls = (b / 4) | 0, k = b % 4;
+    if (k === 0 && z > 1.8) continue;                                      // free-flowing roads only glow when the whole city is in view (the cars show it up close)
+    ctx.globalAlpha = alpha * (k === 0 ? 0.5 : 0.85); ctx.strokeStyle = col[k]; ctx.lineWidth = wd[cls] * cellW;
+    for (let cy = Math.max(0, Math.floor(vy0 / 16)); cy <= Math.floor(vy1 / 16); cy++) for (let cx = Math.max(0, Math.floor(vx0 / 16)); cx <= Math.floor(vx1 / 16); cx++) {
+      const arr = T.rib.B.get(cx + "," + cy); if (arr && arr[b]) ctx.stroke(arr[b]);
+    }
+  }
+  ctx.restore();
+}
+
+function trafficDraw(ctx, cellW, z) {
+  const T = TR, C = TRAFFIC_CFG, E = T.g.edges;
+  const x0 = cam.cx * W - W / (2 * z), x1 = cam.cx * W + W / (2 * z), y0 = cam.cy * H - H / (2 * z), y1 = cam.cy * H + H / (2 * z);
+  trWindow(z, x0, y0, x1, y1);
+  const rz = C.ribbonZ, ra = 1 - trClamp((z - rz[0]) / (rz[1] - rz[0]), 0, 1);
+  if (ra > 0.02) trRibbons(ctx, cellW, z, ra, x0 - 1, y0 - 1, x1 + 1, y1 + 1);
+  const mps = T.mps, mw = cellW / mps, carW = Math.max(C.drawM * mw, 2.6 / z), big = carW * z >= 3.6, dotW = Math.min(carW, 2.2 / z), clk = (performance.now() / 350) | 0;
+  const fl = [], dots = C.colors.map(() => []), stop = [];
+  for (const e of T.active) {
+    const mc = e.mc; if (!mc || e.bx1 < x0 - 0.2 || e.bx0 > x1 + 0.2 || e.by1 < y0 - 0.2 || e.by0 > y1 + 0.2) continue;
+    const nl = C.lanes[e.cls];
+    for (let d = 0; d < 2; d++) for (let l = 0; l < nl; l++) for (const c of mc[d].lanes[l]) {
+      const ds = c.u / mps, fw = d === 0, [px, py] = roadPoint(e, ds, fw);
+      if (px < x0 - 0.05 || px > x1 + 0.05 || py < y0 - 0.05 || py > y1 + 0.05) continue;
+      if (!big && c.crash <= 0) { (c.v < 2 && c.wait > 1.5 ? stop : dots[c.col]).push(px, py); continue; }     // far away: no heading or lane needed
+      let [qx, qy] = roadPoint(e, ds + 0.004, fw), dx = qx - px, dy = qy - py;
+      if (dx === 0 && dy === 0) { [qx, qy] = roadPoint(e, Math.max(0, ds - 0.004), fw); dx = px - qx; dy = py - qy; }
+      const h = Math.hypot(dx, dy) || 1; dx /= h; dy /= h;
+      const off = (e.cls === 2 ? 2 + l * 3.4 : e.cls === 1 ? 2.6 : 1.7) / mps, X = px + dy * off, Y = py - dx * off;   // drive on the left, like in New Zealand
+      if (c.crash > 0) { fl.push(X, Y, dx, dy); continue; }
+      if (big) dots[c.col].push(X, Y, dx, dy, c.v < 1.5 ? 1 : 0); else (c.v < 2 && c.wait > 1.5 ? stop : dots[c.col]).push(X, Y);
+    }
+  }
+  ctx.save();
+  if (!big) {                                                                  // far away: a car is a little square, jammed cars are red
+    for (let k = 0; k < dots.length; k++) { const a = dots[k]; if (!a.length) continue; ctx.fillStyle = C.colors[k]; for (let i = 0; i < a.length; i += 2) ctx.fillRect(a[i] * cellW - dotW / 2, a[i + 1] * cellW - dotW / 2, dotW, dotW); }
+    ctx.fillStyle = "#ff4d4d"; for (let i = 0; i < stop.length; i += 2) ctx.fillRect(stop[i] * cellW - dotW / 2, stop[i + 1] * cellW - dotW / 2, dotW, dotW);
+  } else {
+    const L = carW, Wd = carW * 0.46;
+    for (let k = 0; k < dots.length; k++) {
+      const a = dots[k]; if (!a.length) continue;
+      for (let i = 0; i < a.length; i += 5) {
+        ctx.save(); ctx.translate(a[i] * cellW, a[i + 1] * cellW); ctx.rotate(Math.atan2(a[i + 3], a[i + 2]));
+        ctx.fillStyle = C.colors[k]; ctx.fillRect(-L / 2, -Wd / 2, L, Wd);
+        ctx.fillStyle = "rgba(15,23,42,0.75)"; ctx.fillRect(-L * 0.12, -Wd * 0.38, L * 0.34, Wd * 0.76);       // windscreen
+        if (a[i + 4]) { ctx.fillStyle = "#ef4444"; ctx.fillRect(-L / 2 - L * 0.02, -Wd / 2, L * 0.1, Wd); }       // brake lights
+        else if (z > 14) { ctx.fillStyle = "rgba(254,240,138,0.28)"; ctx.beginPath(); ctx.moveTo(L / 2, -Wd * 0.3); ctx.lineTo(L * 1.5, -Wd * 0.9); ctx.lineTo(L * 1.5, Wd * 0.9); ctx.lineTo(L / 2, Wd * 0.3); ctx.fill(); }
+        ctx.restore();
+      }
+    }
+  }
+  for (let i = 0; i < fl.length; i += 4) {                                      // wrecks: hazard lights flash
+    const X = fl[i] * cellW, Y = fl[i + 1] * cellW, r = Math.max(carW * 1.3, 6 / z);
+    ctx.fillStyle = "rgba(239,68,68,0.28)"; ctx.beginPath(); ctx.arc(X, Y, r, 0, 7); ctx.fill();
+    ctx.save(); ctx.translate(X, Y); ctx.rotate(Math.atan2(fl[i + 3], fl[i + 2]) + 0.5);
+    ctx.fillStyle = "#475569"; ctx.fillRect(-carW / 2, -carW * 0.23, carW, carW * 0.46); ctx.restore();
+    ctx.fillStyle = clk % 2 ? "#fb923c" : "#fde047"; ctx.beginPath(); ctx.arc(X, Y, Math.max(carW * 0.35, 1.6 / z), 0, 7); ctx.fill();
+  }
+  ctx.restore();
+}
+
 // Where to draw a car right now: between its last two simulation steps, so it glides instead of jumping
 function carPose(v, al) {
   if (v.px === undefined) return [v.x, v.y, Math.atan2(v.targetY - v.y, v.targetX - v.x)];
@@ -2006,12 +2301,13 @@ function buildGrid() {
   if (lh) lh.textContent = "Houses / suburbs (each square ≈ " + fmt(perCell) + " houses)";
   if (hOf) hOf.textContent = "Houses destroyed (of " + fmt(c.houses) + ")";
   const lc = $("legCars");
-  if (lc) lc.textContent = "Cars: white = evacuating, red = stuck (each dot ≈ " + fmt(carsPerDot(c)) + " cars)";
+  if (lc) lc.textContent = c.real ? "Traffic: roads glow green → red with the jam; zoom in to see every car (💥 = crash)" : "Cars: white = evacuating, red = stuck (each dot ≈ " + fmt(carsPerDot(c)) + " cars)";
 
   initialPop = c.pop;
   outCount = 0;
   caughtCount = 0;
   currentAP = 100;
+  TR = null; if (R && R.rg && R.g) trafficInit(R.g, c);          // traffic on the real roads
 }
 
 // Spawn Monster(s)
@@ -2393,6 +2689,7 @@ function simStep() {
   if (c.real && c.real.g) {
     if (Math.floor(t) % 6 === 0 && Math.floor(t) !== c.real.g.lastRoute) { c.real.g.lastRoute = Math.floor(t); routeField(c.real.g); }
     stepRoadVehicles(c.real.g);
+    if (TR) { if (Math.floor(t) % 6 === 0) trafficReroute(c); trafficUpdate(c); }
   } else for (let i = vehicles.length - 1; i >= 0; i--) {
     const v = vehicles[i];
     const dx = v.targetX - v.x, dy = v.targetY - v.y;
@@ -3279,7 +3576,8 @@ function draw() {
   const kz = Math.pow(z, -0.5);
   const carU = FP ? Math.min(18, Math.max(8, 9 * (cellW / FP.mps) * z)) / (0.8 * z) : cellW;   // car size unit: real size once houses are readable
   const al = running ? Math.max(0, Math.min(1, acc)) : 1;      // how far we are between two simulation steps
-  for (const v of vehicles) {
+  if (TR) trafficDraw(ctx, cellW, z);
+  for (const v of (TR ? [] : vehicles)) {
     const [cx, cy, ca] = carPose(v, al), vx = cx * cellW, vy = cy * cellW;
     if (z >= 3) {                                   // zoomed in: a small car pointing where it is going
       ctx.save();
@@ -3366,7 +3664,7 @@ function draw() {
   // HUD and Stats Updates
   $("clockText").textContent = t < 0 ? `T−${-t} min` : `T+${t} min`;
   $("apVal").textContent = Math.round(currentAP);
-  $("trafficCount").textContent = fmt(vehicles.length * carsPerDot(CITIES[city]));
+  $("trafficCount").textContent = fmt(TR ? TR.moving : vehicles.length * carsPerDot(CITIES[city]));
   $("sLost").textContent = getDamagePercent() + "%";
   $("sOut").textContent = fmt(outCount);
   $("sIn").textContent = fmt(Math.max(0, initialPop - outCount - caughtCount));
@@ -3391,6 +3689,8 @@ function animLoop(timestamp) {
     acc--;
     simStep();
   }
+  if (TR) trafficFrame((timestamp - (animLoop.prev || timestamp)) / 1000);
+  animLoop.prev = timestamp;
   draw();
   raf = requestAnimationFrame(animLoop);
 }
@@ -4293,8 +4593,8 @@ function selRefresh(force) {
   }
   owned = ppl0 * carRate;
   let dots = 0;
-  for (const v of vehicles) if (selIn(v.x, v.y)) dots++;
-  const perDot = carsPerDot(c), lost = Math.max(0, ppl0 - ppl - out);
+  if (!TR) for (const v of vehicles) if (selIn(v.x, v.y)) dots++;
+  const perDot = carsPerDot(c), onRoad = TR ? trafficInRegion() : dots * perDot, lost = Math.max(0, ppl0 - ppl - out);
   const set = (id, t) => { $(id).textContent = t; };
   set("apTitle", "📐 Selected area" + (selInfo.km2 != null ? " · " + (selInfo.km2 < 0.1 ? (selInfo.km2 * 100).toFixed(1) + " ha" : selInfo.km2.toFixed(selInfo.km2 < 10 ? 2 : 1) + " km²") : ""));
   set("apHouses", fmt(houses - hLost));
@@ -4305,7 +4605,7 @@ function selRefresh(force) {
   set("apPeople", fmt(ppl));
   set("apPeopleSub", (out >= 0.5 || lost >= 0.5) ? "started with " + fmt(ppl0) + " · " + fmt(out) + " evacuated · " + fmt(lost) + " lost" : "");
   set("apCars", "~" + fmt(owned));
-  set("apCarsSub", dots > 0 ? "belong to people here · ~" + fmt(dots * perDot) + " on the road now" : "belong to people here · none on the road right now");
+  set("apCarsSub", onRoad >= 1 ? "belong to people here · ~" + fmt(onRoad) + " on the road now" : "belong to people here · none on the road right now");
   $("areaPanel").style.display = "";
 }
 window.selClear = selClear; window.selDraw = selDraw;

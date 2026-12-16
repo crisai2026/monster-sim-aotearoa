@@ -37,7 +37,7 @@ Notas:
 
 ## Mapas reales (Auckland)
 
-Auckland usa datos abiertos reales: costa, relieve y calles (OpenStreetMap), edificios (LINZ), y población del censo 2023 (Stats NZ). A zoom alto se ven las huellas reales de cada edificio; el botón **🏘 Street** (o la tecla **S**) baja a nivel calle. El botón **📐 Select** (tecla **A**) marca un área —rectángulo o dibujo libre— y muestra cuántas casas, edificios, personas y autos hay dentro, en vivo durante el ataque. El tráfico usa la flota real de Auckland (1,69 millones de vehículos registrados, NZTA) y los autos se deslizan entre pasos en vez de saltar.
+Auckland usa datos abiertos reales: costa, relieve y calles (OpenStreetMap), edificios (LINZ), y población del censo 2023 (Stats NZ). A zoom alto se ven las huellas reales de cada edificio; el botón **🏘 Street** (o la tecla **S**) baja a nivel calle. El botón **📐 Select** (tecla **A**) marca un área —rectángulo o dibujo libre— y muestra cuántas casas, edificios, personas y autos hay dentro, en vivo durante el ataque. El tráfico usa la flota real de Auckland (1,69 millones de vehículos registrados, NZTA) y los autos se deslizan entre pasos en vez de saltar. En Auckland el tráfico es de verdad: de lejos las calles brillan de verde a rojo según el atasco y ves miles de autos; al acercarte cada auto es un auto (guarda distancia, frena, hace cola, choca y da la vuelta si la calle está destruida), y al evacuar se forman atascos hacia las salidas.
 
 Los scripts que preparan esos datos están en `pipeline/`. Se corren en este orden: `build_city.py`, `road_graph.py`, `house_slots.py` y `footprints.py`. Las otras ciudades siguen con su mapa de siempre hasta que se les haga el suyo.
 
