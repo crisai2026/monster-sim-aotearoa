@@ -1215,8 +1215,11 @@ let baseStale = true;
 // Cars: each dot on the map stands for many real cars (about 2.5 people per car)
 const CAR_CAP = 900;
 const AREA_CFG = { maskPx: 16, houseMinM2: 40, houseMaxM2: 400, refreshMs: 500, minDragPx: 6, edgeTolPx: 10 };   // area selection: lasso accuracy, what counts as a "house", panel refresh
-const totalCars = c => c.pop * (c.carPct ?? 60) / 100 / 2.5;
-const carsPerDot = c => Math.max(1, totalCars(c) / CAR_CAP);
+// Real maps use the real fleet: Auckland has 1,690,051 registered vehicles (NZTA, Jan 2025) for 1,656,486 residents (Census 2023).
+// 'moving' = share of the fleet on the road on a normal day; 'movingMax' = share when everybody is evacuating (CAR_CAP dots = movingMax).
+const FLEET = { vehPerPerson: 1690051 / 1656486, moving: 0.10, movingMax: 0.40 };
+const totalCars = c => c.real ? c.pop * FLEET.vehPerPerson : c.pop * (c.carPct ?? 60) / 100 / 2.5;
+const carsPerDot = c => Math.max(1, c.real ? totalCars(c) * FLEET.movingMax / CAR_CAP : totalCars(c) / CAR_CAP);
 // Live commands the player can change during a run
 function freshCmd() {
   return { art: "std", chop: "rescue", fenzSurge: false, evacUntil: -1e9, evacCd: -1e9, wallUntil: -1e9, wallCd: -1e9,
@@ -1648,6 +1651,7 @@ function stepRoadVehicles(g) {
   const edges = g.edges;
   for (let i = vehicles.length - 1; i >= 0; i--) {
     const v = vehicles[i], r = v.r; let E = edges[r.e];
+    v.px = v.x; v.py = v.y; v.pa = v.a;                      // where it was one step ago (the drawing slides between the two)
     const [ax, ay] = roadPoint(E, r.u + 0.9, r.fwd), ac = cellAt(Math.floor(ax), Math.floor(ay));
     if (ac && ac.type !== "water" && (ac.dead || ac.burn > 0 || ac.wet > 0 || ac.frozen > 0)) {
       v.braking = true; v.wait++;
@@ -1667,8 +1671,15 @@ function stepRoadVehicles(g) {
     }
     if (gone) { vehicles.splice(i, 1); continue; }
     const [x, y] = roadPoint(E, r.u, r.fwd), [tx, ty] = roadPoint(E, r.u + 0.6, r.fwd);
-    v.x = x; v.y = y; v.targetX = tx; v.targetY = ty;
+    v.x = x; v.y = y; v.targetX = tx; v.targetY = ty; v.a = Math.atan2(ty - y, tx - x);
   }
+}
+
+// Where to draw a car right now: between its last two simulation steps, so it glides instead of jumping
+function carPose(v, al) {
+  if (v.px === undefined) return [v.x, v.y, Math.atan2(v.targetY - v.y, v.targetX - v.x)];
+  const a0 = v.pa === undefined ? v.a : v.pa, d = ((v.a - a0 + 3 * Math.PI) % (2 * Math.PI)) - Math.PI;
+  return [v.px + (v.x - v.px) * al, v.py + (v.y - v.py) * al, a0 + d * al];
 }
 
 function strokeRoads(ctx, cellW, list, vis) {
@@ -1943,7 +1954,7 @@ function buildGrid() {
   }
 
   // Pre-seed initial civilian evacuation traffic along roads
-  const nCars = Math.round(90 * (c.carPct ?? 60) / 60);
+  const nCars = R ? Math.round(CAR_CAP * FLEET.moving / FLEET.movingMax) : Math.round(90 * (c.carPct ?? 60) / 60);
   if (R && R.rg) {
     const g = decodeRoadGraph(R);
     routeField(g);
@@ -3267,12 +3278,13 @@ function draw() {
   // Draw Evacuation Vehicles & Dynamic Headlights / Brake Lights
   const kz = Math.pow(z, -0.5);
   const carU = FP ? Math.min(18, Math.max(8, 9 * (cellW / FP.mps) * z)) / (0.8 * z) : cellW;   // car size unit: real size once houses are readable
+  const al = running ? Math.max(0, Math.min(1, acc)) : 1;      // how far we are between two simulation steps
   for (const v of vehicles) {
-    const vx = v.x * cellW, vy = v.y * cellW;
+    const [cx, cy, ca] = carPose(v, al), vx = cx * cellW, vy = cy * cellW;
     if (z >= 3) {                                   // zoomed in: a small car pointing where it is going
       ctx.save();
       ctx.translate(vx, vy);
-      ctx.rotate(Math.atan2(v.targetY - v.y, v.targetX - v.x));
+      ctx.rotate(ca);
       ctx.fillStyle = v.braking ? "#ef4444" : "#f8fafc";
       ctx.fillRect(-carU * 0.4, -carU * 0.2, carU * 0.8, carU * 0.4);
       ctx.fillStyle = v.braking ? "#7f1d1d" : "#0f172a";
@@ -4272,7 +4284,7 @@ function selCompute() {
 function selRefresh(force) {
   if (!selEntries) return;
   let houses = 0, hLost = 0, build = 0, buildLost = 0, ppl = 0, ppl0 = 0, out = 0, owned = 0;
-  const c = CITIES[city], carRate = (c.carPct ?? 60) / 100 / 2.5;
+  const c = CITIES[city], carRate = c.real ? FLEET.vehPerPerson : (c.carPct ?? 60) / 100 / 2.5;
   for (const e of selEntries) {
     const g = grid[e.i]; if (!g) continue;
     build += e.nB; if (g.dead) buildLost += e.nB;
