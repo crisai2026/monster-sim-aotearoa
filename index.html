@@ -1680,8 +1680,11 @@ function stepRoadVehicles(g) {
 // Close up every car is its own little car: it keeps its distance, brakes, queues, crashes, and turns round when the road is wrecked.
 const TRAFFIC_CFG = {
   timeScale: 6,                       // cars move this many times faster than in life, so you can watch them
-  maxCars: 12000,                     // most cars simulated and drawn at once
-  carM: 4.5, drawM: 6, minGapM: 2.5, headwayS: 1.3, accel: 2.5, brake: 7,
+  maxCars: 30000,                     // most cars simulated and drawn at once
+  mix: [0.82, 0.93, 0.985],           // share of cars / vans and utes / trucks (the rest are buses)
+  lenM: [4.5, 5.4, 9, 11.5],          // length in metres: car, van, truck, bus
+  widM: [1.8, 2.0, 2.5, 2.55],       // width in metres
+  carM: 4.5, drawM: 7, minGapM: 2.5, headwayS: 1.3, accel: 2.5, brake: 7,
   limits: [11, 14, 27],               // free speed in m/s by road class (local street, main road, motorway)
   weights: [0.5, 2, 5],               // how busy each class is compared with the others on a normal day
   lanes: [1, 1, 2],                   // lanes each way
@@ -1694,7 +1697,7 @@ const TRAFFIC_CFG = {
   ribbonZ: [2.5, 6],                  // zoom where the green/red glow fades out
   colors: ["#f1f5f9", "#cbd5e1", "#94a3b8", "#334155", "#b91c1c", "#1d4ed8", "#a16207", "#15803d"],
 };
-let TR = null;
+let TR = null, hudTick = 0;
 const trClamp = (x, a, b) => x < a ? a : x > b ? b : x;
 
 function trafficInit(g, c) {
@@ -1754,7 +1757,9 @@ function trafficUpdate(c) {
 
 function trColor() { const r = Math.random(); return r < 0.3 ? 0 : r < 0.55 ? 1 : r < 0.7 ? 2 : r < 0.82 ? 3 : 4 + ((Math.random() * 4) | 0); }   // mostly white, silver and grey, like real traffic
 function trCar(cls) {
-  return { u: 0, v: TRAFFIC_CFG.limits[cls] * 0.6, lane: 0, flee: Math.random() < TR.surge, wait: 0, crash: 0, col: trColor(), vf: 0.9 + Math.random() * 0.2 };
+  const C = TRAFFIC_CFG, r = Math.random(), kind = r < C.mix[0] ? 0 : r < C.mix[1] ? 1 : r < C.mix[2] ? 2 : 3;   // car, van, truck or bus
+  const col = kind === 3 ? 5 : kind === 2 ? (Math.random() < 0.6 ? 0 : 1 + ((Math.random() * 6) | 0)) : trColor();
+  return { u: 0, v: C.limits[cls] * 0.6, lane: 0, flee: Math.random() < TR.surge, wait: 0, crash: 0, col, kind, len: C.lenM[kind], vf: (kind >= 2 ? 0.82 : 0.9) + Math.random() * 0.2 };
 }
 function trPopulate(e) {
   const T = TR, C = TRAFFIC_CFG, nl = C.lanes[e.cls], len = e.lenM, gap = C.carM + C.minGapM + 2;
@@ -1765,7 +1770,7 @@ function trPopulate(e) {
     for (let k = 0; k < n; k++) { const c = trCar(e.cls); c.u = Math.random() * len; c.lane = k % nl; e.mc[d].lanes[c.lane].push(c); }
     for (let l = 0; l < nl; l++) {
       const a = e.mc[d].lanes[l]; a.sort((p, q) => q.u - p.u);
-      for (let i = 1; i < a.length; i++) if (a[i].u > a[i - 1].u - gap) { a.splice(i, 1); i--; }
+      for (let i = 1; i < a.length; i++) if (a[i].u > a[i - 1].u - (a[i - 1].len + C.minGapM + 1.5)) { a.splice(i, 1); i--; }
     }
   }
 }
@@ -1799,7 +1804,7 @@ function trNext(e, node, car) {
 // Put a car at the start of a lane if there is room. Returns true when it fit.
 function trEnter(e2, fwd2, car) {
   const C = TRAFFIC_CFG, nl = C.lanes[e2.cls], lane = Math.floor(Math.random() * nl), a = e2.mc[fwd2 ? 0 : 1].lanes[lane], rear = a[a.length - 1];
-  if (rear && rear.u < C.carM + C.minGapM + 2) return false;
+  if (rear && rear.u < rear.len + C.minGapM + 2) return false;
   car.u = 0; car.lane = lane; car.wait = 0; a.push(car); return true;
 }
 
@@ -1812,14 +1817,14 @@ function trLane(e, d, arr, dt) {
     const c = arr[i];
     if (c.crash > 0) { c.v = 0; c.crash -= dt; if (c.crash <= 0) { arr.splice(i, 1); i--; continue; } lead = c; continue; }
     let gap;
-    if (lead) gap = lead.u - C.carM - c.u;
+    if (lead) gap = lead.u - lead.len - c.u;
     else if (obs >= 0 && obs > c.u - 1) gap = obs - 3 - c.u;
     else if (gateShut) gap = len - c.u;
     else gap = 1e9;
     const vt = Math.min(vlim * c.vf, Math.max(0, (gap - C.minGapM) / C.headwayS));
     c.v += trClamp(vt - c.v, -C.brake * dt, C.accel * dt);
     c.u += c.v * dt;
-    if (lead && c.u > lead.u - C.carM - 0.3) { c.u = lead.u - C.carM - 0.3; c.v = Math.min(c.v, lead.v); }
+    if (lead && c.u > lead.u - lead.len - 0.3) { c.u = lead.u - lead.len - 0.3; c.v = Math.min(c.v, lead.v); }
     if (c.v < 0.6) c.wait += dt; else c.wait = 0;
     if (e.blocked && c.wait > C.uturnS) { (turn || (turn = [])).push(c); }
     lead = c;
@@ -1827,7 +1832,7 @@ function trLane(e, d, arr, dt) {
   if (turn) for (const c of turn) {                                          // the road ahead is wrecked: turn round if there is room
     const k = arr.indexOf(c); if (k < 0) continue;
     const a2 = e.mc[1 - d].lanes[0], rear = a2[a2.length - 1], uu = len - c.u;
-    if (!rear || rear.u > C.carM + C.minGapM + 2) { arr.splice(k, 1); c.u = Math.max(0, uu); c.wait = 0; c.lane = 0; a2.push(c); a2.sort((p, q) => q.u - p.u); }
+    if (a2.every(q => Math.abs(q.u - uu) > Math.max(q.len, c.len) + C.minGapM + 1)) { arr.splice(k, 1); c.u = Math.max(0, uu); c.wait = 0; c.lane = 0; a2.push(c); a2.sort((p, q) => q.u - p.u); }
   }
   while (arr.length && arr[0].u >= len && arr[0].crash <= 0) {               // reached the junction
     const c = arr[0];
@@ -1838,7 +1843,7 @@ function trLane(e, d, arr, dt) {
     const e2 = trNext(e, node, c);
     if (!e2.mc) { arr.shift(); continue; }                                   // it drove out of the part we are simulating
     const fwd2 = e2.a === node;
-    if (e2 === e) { const a2 = e.mc[1 - d].lanes[0], rear = a2[a2.length - 1]; if (rear && rear.u < C.carM + C.minGapM + 2) { c.u = len; c.v = 0; break; } arr.shift(); c.u = 0; c.lane = 0; c.wait = 0; a2.push(c); continue; }   // dead end: turn round
+    if (e2 === e) { const a2 = e.mc[1 - d].lanes[0], rear = a2[a2.length - 1]; if (rear && rear.u < rear.len + C.minGapM + 2) { c.u = len; c.v = 0; break; } arr.shift(); c.u = 0; c.lane = 0; c.wait = 0; a2.push(c); continue; }   // dead end: turn round
     if (trEnter(e2, fwd2, c)) { arr.shift(); if (Math.random() < T.surge) c.flee = true; } else { c.u = len; c.v = 0; break; }
   }
 }
@@ -1926,36 +1931,56 @@ function trafficDraw(ctx, cellW, z) {
   const rz = C.ribbonZ, ra = 1 - trClamp((z - rz[0]) / (rz[1] - rz[0]), 0, 1);
   if (ra > 0.02) trRibbons(ctx, cellW, z, ra, x0 - 1, y0 - 1, x1 + 1, y1 + 1);
   const mps = T.mps, mw = cellW / mps, carW = Math.max(C.drawM * mw, 2.6 / z), big = carW * z >= 3.6, dotW = Math.min(carW, 2.2 / z), clk = (performance.now() / 350) | 0;
-  const fl = [], dots = C.colors.map(() => []), stop = [];
+  const fl = [], dots = C.colors.map(() => []), stop = [], hv = [];
   for (const e of T.active) {
     const mc = e.mc; if (!mc || e.bx1 < x0 - 0.2 || e.bx0 > x1 + 0.2 || e.by1 < y0 - 0.2 || e.by0 > y1 + 0.2) continue;
     const nl = C.lanes[e.cls];
     for (let d = 0; d < 2; d++) for (let l = 0; l < nl; l++) for (const c of mc[d].lanes[l]) {
       const ds = c.u / mps, fw = d === 0, [px, py] = roadPoint(e, ds, fw);
       if (px < x0 - 0.05 || px > x1 + 0.05 || py < y0 - 0.05 || py > y1 + 0.05) continue;
-      if (!big && c.crash <= 0) { (c.v < 2 && c.wait > 1.5 ? stop : dots[c.col]).push(px, py); continue; }     // far away: no heading or lane needed
+      if (!big && c.crash <= 0) { if (c.v < 2 && c.wait > 1.5) stop.push(px, py); else if (c.kind >= 2) hv.push(px, py, c.col); else dots[c.col].push(px, py); continue; }     // far away: no heading or lane needed
       let [qx, qy] = roadPoint(e, ds + 0.004, fw), dx = qx - px, dy = qy - py;
       if (dx === 0 && dy === 0) { [qx, qy] = roadPoint(e, Math.max(0, ds - 0.004), fw); dx = px - qx; dy = py - qy; }
       const h = Math.hypot(dx, dy) || 1; dx /= h; dy /= h;
       const off = (e.cls === 2 ? 2 + l * 3.4 : e.cls === 1 ? 2.6 : 1.7) / mps, X = px + dy * off, Y = py - dx * off;   // drive on the left, like in New Zealand
       if (c.crash > 0) { fl.push(X, Y, dx, dy); continue; }
-      if (big) dots[c.col].push(X, Y, dx, dy, c.v < 1.5 ? 1 : 0); else (c.v < 2 && c.wait > 1.5 ? stop : dots[c.col]).push(X, Y);
+      dots[c.col].push(X, Y, dx, dy, c.v < 1.5 ? 1 : 0, c.kind);
     }
   }
   ctx.save();
   if (!big) {                                                                  // far away: a car is a little square, jammed cars are red
     for (let k = 0; k < dots.length; k++) { const a = dots[k]; if (!a.length) continue; ctx.fillStyle = C.colors[k]; for (let i = 0; i < a.length; i += 2) ctx.fillRect(a[i] * cellW - dotW / 2, a[i + 1] * cellW - dotW / 2, dotW, dotW); }
+    const hw = dotW * 1.4; for (let i = 0; i < hv.length; i += 3) { ctx.fillStyle = C.colors[hv[i + 2]]; ctx.fillRect(hv[i] * cellW - hw / 2, hv[i + 1] * cellW - hw / 2, hw, hw); }
     ctx.fillStyle = "#ff4d4d"; for (let i = 0; i < stop.length; i += 2) ctx.fillRect(stop[i] * cellW - dotW / 2, stop[i + 1] * cellW - dotW / 2, dotW, dotW);
   } else {
-    const L = carW, Wd = carW * 0.46;
+    const sc = (C.drawM / C.carM) * mw, rr = typeof ctx.roundRect === "function", shade = z > 10, beam = z > 14;
     for (let k = 0; k < dots.length; k++) {
       const a = dots[k]; if (!a.length) continue;
-      for (let i = 0; i < a.length; i += 5) {
+      const col = C.colors[k];
+      for (let i = 0; i < a.length; i += 6) {
+        const kd = a[i + 5], L = C.lenM[kd] * sc, Wd = C.widM[kd] * sc, hl = L / 2, hw = Wd / 2;
         ctx.save(); ctx.translate(a[i] * cellW, a[i + 1] * cellW); ctx.rotate(Math.atan2(a[i + 3], a[i + 2]));
-        ctx.fillStyle = C.colors[k]; ctx.fillRect(-L / 2, -Wd / 2, L, Wd);
-        ctx.fillStyle = "rgba(15,23,42,0.75)"; ctx.fillRect(-L * 0.12, -Wd * 0.38, L * 0.34, Wd * 0.76);       // windscreen
-        if (a[i + 4]) { ctx.fillStyle = "#ef4444"; ctx.fillRect(-L / 2 - L * 0.02, -Wd / 2, L * 0.1, Wd); }       // brake lights
-        else if (z > 14) { ctx.fillStyle = "rgba(254,240,138,0.28)"; ctx.beginPath(); ctx.moveTo(L / 2, -Wd * 0.3); ctx.lineTo(L * 1.5, -Wd * 0.9); ctx.lineTo(L * 1.5, Wd * 0.9); ctx.lineTo(L / 2, Wd * 0.3); ctx.fill(); }
+        if (shade) { ctx.fillStyle = "rgba(0,0,0,0.22)"; ctx.fillRect(-hl + hw * 0.25, -hw + hw * 0.3, L, Wd); }
+        ctx.fillStyle = col;
+        if (rr && z > 6) { ctx.beginPath(); ctx.roundRect(-hl, -hw, L, Wd, kd >= 2 ? Wd * 0.14 : Wd * 0.3); ctx.fill(); } else ctx.fillRect(-hl, -hw, L, Wd);
+        if (kd === 0 || kd === 1) {                                              // car or van: windscreen, rear window, bright roof
+          ctx.fillStyle = "rgba(15,23,42,0.78)"; ctx.fillRect(L * 0.08, -hw * 0.78, L * 0.22, Wd * 0.78);
+          ctx.fillRect(-L * 0.38, -hw * 0.66, L * 0.12, Wd * 0.66);
+          ctx.fillStyle = "rgba(255,255,255,0.20)"; ctx.fillRect(-L * 0.24, -hw * 0.7, L * 0.32, Wd * 0.7);
+        } else if (kd === 2) {                                                   // truck: cab and a load box
+          ctx.fillStyle = "rgba(15,23,42,0.78)"; ctx.fillRect(L * 0.34, -hw * 0.8, L * 0.1, Wd * 0.8);
+          ctx.fillStyle = "rgba(255,255,255,0.22)"; ctx.fillRect(-hl, -hw, L * 0.7, Wd);
+          ctx.fillStyle = "rgba(0,0,0,0.18)"; ctx.fillRect(-hl + L * 0.7, -hw, L * 0.02, Wd);
+        } else {                                                                 // bus: a row of windows
+          ctx.fillStyle = "rgba(15,23,42,0.7)"; ctx.fillRect(-hl * 0.88, -hw * 0.86, L * 0.82, Wd * 0.86);
+          ctx.fillStyle = "rgba(255,255,255,0.35)"; ctx.fillRect(-hl * 0.88, -hw * 0.05, L * 0.82, Wd * 0.1);
+        }
+        if (a[i + 4]) { ctx.fillStyle = "#ef4444"; ctx.fillRect(-hl - L * 0.01, -hw, L * 0.07, Wd * 0.3); ctx.fillRect(-hl - L * 0.01, hw - Wd * 0.3, L * 0.07, Wd * 0.3); }   // brake lights
+        else if (shade) { ctx.fillStyle = "rgba(185,28,28,0.75)"; ctx.fillRect(-hl, -hw, L * 0.04, Wd * 0.22); ctx.fillRect(-hl, hw - Wd * 0.22, L * 0.04, Wd * 0.22); }
+        if (beam) {                                                              // headlights and their glow
+          ctx.fillStyle = "#fef9c3"; ctx.fillRect(hl - L * 0.04, -hw, L * 0.05, Wd * 0.24); ctx.fillRect(hl - L * 0.04, hw - Wd * 0.24, L * 0.05, Wd * 0.24);
+          ctx.fillStyle = "rgba(254,240,138,0.15)"; ctx.beginPath(); ctx.moveTo(hl, -Wd * 0.3); ctx.lineTo(hl + L * 0.8, -Wd * 0.8); ctx.lineTo(hl + L * 0.8, Wd * 0.8); ctx.lineTo(hl, Wd * 0.3); ctx.fill();
+        }
         ctx.restore();
       }
     }
@@ -3665,6 +3690,7 @@ function draw() {
   $("clockText").textContent = t < 0 ? `T−${-t} min` : `T+${t} min`;
   $("apVal").textContent = Math.round(currentAP);
   $("trafficCount").textContent = fmt(TR ? TR.moving : vehicles.length * carsPerDot(CITIES[city]));
+  if (TR && (hudTick = (hudTick || 0) + 1) % 15 === 0) { const lc = $("legCars"); if (lc) { const n = Math.round(1 / Math.max(0.02, TR.thin)); lc.textContent = "Traffic: roads glow green → red with the jam. " + (n > 1 ? "Showing about 1 car in " + n + " at this zoom — zoom in to see every car" : "Every car is drawn") + " (💥 = crash)"; } }
   $("sLost").textContent = getDamagePercent() + "%";
   $("sOut").textContent = fmt(outCount);
   $("sIn").textContent = fmt(Math.max(0, initialPop - outCount - caughtCount));
